@@ -14,6 +14,7 @@ const PORT = process.env.PORT || 4000;
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
 
 app.use(cors({ origin: process.env.CORS_ORIGIN?.split(',') || '*' }));
+app.set('trust proxy', true);
 app.use(express.json({ limit: '2mb' }));
 
 
@@ -37,9 +38,56 @@ function sign(user) {
 function addMinutes(date, minutes) { return new Date(date.getTime() + minutes * 60000); }
 function toMinutes(time) { const [h, m] = String(time).slice(0,5).split(':').map(Number); return h * 60 + m; }
 function timeFromMinutes(minutes) { return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`; }
-function generatePassword() { return `Nb-${crypto.randomBytes(3).toString('hex')}-${Math.floor(100 + Math.random() * 900)}`; }
+function normalizeText(value) { return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, ''); }
+function nameParts(fullName) { return normalizeText(fullName).trim().split(/\s+/).filter(Boolean); }
+function generateWorkerPassword(fullName, birthDate) {
+  const parts = nameParts(fullName);
+  const lastName = parts.length > 1 ? parts[parts.length - 1] : parts[0];
+  const cleanLastName = String(lastName || 'Salon').replace(/[^a-z0-9]/gi, '') || 'Salon';
+  const prettyLastName = `${cleanLastName.charAt(0).toUpperCase()}${cleanLastName.slice(1).toLowerCase()}`;
+  const dateNumbers = String(birthDate || '').replace(/\D/g, '');
+  return `${prettyLastName}${dateNumbers.slice(-6)}`;
+}
+function workerUsernameBase(fullName) {
+  const parts = nameParts(fullName).map(part => part.replace(/[^a-z0-9]/gi, '').toLowerCase()).filter(Boolean);
+  const firstName = parts[0] || 'trabajadora';
+  const secondName = parts[1] || '';
+  return `${firstName}${secondName}`.slice(0, 12) || crypto.randomBytes(4).toString('hex');
+}
+async function generateWorkerUsername(fullName) {
+  const base = workerUsernameBase(fullName);
+  for (let i = 0; i < 100; i++) {
+    const suffix = i === 0 ? '' : String(i + 1);
+    const candidate = `${base.slice(0, 12 - suffix.length)}${suffix}`;
+    const exists = await pool.query('select 1 from users where lower(dni)=lower($1)', [candidate]);
+    if (!exists.rowCount) return candidate;
+  }
+  return `${base.slice(0, 8)}${crypto.randomBytes(2).toString('hex')}`;
+}
 function slugify(value) { return String(value || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 32) || crypto.randomBytes(4).toString('hex'); }
 function publicUser(user) { return { id: user.id, dni: user.dni, full_name: user.full_name, role: user.role_code, loyalty_points: user.loyalty_points, is_active: user.is_active }; }
+
+function orderStatusForPayment(method) {
+  const code = String(method?.code || '').toLowerCase();
+  return code.includes('cash') || code.includes('local') || code.includes('tienda') ? 'pending' : 'paid';
+}
+function generateOrderCode() { return `NB-${crypto.randomBytes(3).toString('hex').toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`; }
+function normalizeOrder(row) { return { ...row, items: Array.isArray(row.items) ? row.items : [] }; }
+function clientIp(req) {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return (forwarded || req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+}
+function lateText(seconds) {
+  const total = Math.max(0, Number(seconds || 0));
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  return `${String(minutes).padStart(2, '0')} min ${String(rest).padStart(2, '0')} seg`;
+}
+async function attendanceSettings(req) {
+  const currentIp = clientIp(req);
+  const row = (await pool.query('select value from app_settings where key=$1', ['attendance_allowed_ip'])).rows[0];
+  return { currentIp, allowedIp: row?.value || null };
+}
 
 
 function requireRole(...roles) {
@@ -72,6 +120,91 @@ app.get('/api/payment-methods', async (_, res) => {
   res.json(result.rows);
 });
 
+
+app.get('/api/products', async (_, res) => {
+  const result = await pool.query('select id, sku, name, description, category, price, stock, image_url from products where is_active=true order by category, name');
+  res.json(result.rows);
+});
+
+app.get('/api/admin/products', auth, requireRole('SA', 'OWNER'), async (_, res) => {
+  const result = await pool.query('select * from products where is_active=true order by created_at desc');
+  res.json(result.rows);
+});
+
+app.post('/api/admin/products', auth, requireRole('SA', 'OWNER'), upload.single('image'), async (req, res) => {
+  const { name, description, category = 'Tienda', price, stock = 0 } = req.body;
+  if (!name || price === undefined || price === '') return res.status(400).json({ error: 'Nombre y precio son obligatorios' });
+  if (Number(price) < 0 || Number(stock) < 0) return res.status(400).json({ error: 'Precio y stock no pueden ser negativos' });
+  const sku = `${slugify(name).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+  const imageUrl = req.file ? `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}` : null;
+  const result = await pool.query('insert into products (sku,name,description,category,price,stock,image_url) values ($1,$2,$3,$4,$5,$6,$7) returning *', [sku, name, description || null, category || 'Tienda', price, stock, imageUrl]);
+  res.status(201).json(result.rows[0]);
+});
+
+app.patch('/api/admin/products/:id', auth, requireRole('SA', 'OWNER'), upload.single('image'), async (req, res) => {
+  const { name, description, category, price, stock, isActive } = req.body;
+  const current = await pool.query('select * from products where id=$1', [req.params.id]);
+  if (!current.rowCount) return res.status(404).json({ error: 'Producto no encontrado' });
+  if ((price !== undefined && price !== '' && Number(price) < 0) || (stock !== undefined && stock !== '' && Number(stock) < 0)) return res.status(400).json({ error: 'Precio y stock no pueden ser negativos' });
+  const imageUrl = req.file ? `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}` : null;
+  const activeValue = typeof isActive === 'boolean' ? isActive : (isActive === 'false' ? false : null);
+  const result = await pool.query(`update products set name=coalesce($1,name), description=coalesce($2,description), category=coalesce($3,category), price=coalesce($4,price), stock=coalesce($5,stock), image_url=coalesce($6,image_url), is_active=coalesce($7,is_active), updated_at=now() where id=$8 returning *`, [name || null, description || null, category || null, price === undefined || price === '' ? null : price, stock === undefined || stock === '' ? null : stock, imageUrl, activeValue, req.params.id]);
+  res.json(result.rows[0]);
+});
+
+app.delete('/api/admin/products/:id', auth, requireRole('SA', 'OWNER'), async (req, res) => {
+  const result = await pool.query('update products set is_active=false, updated_at=now() where id=$1 returning *', [req.params.id]);
+  if (!result.rowCount) return res.status(404).json({ error: 'Producto no encontrado' });
+  res.json({ ok: true });
+});
+
+app.get('/api/store/orders', auth, async (req, res) => {
+  const isAdmin = req.user.role === 'SA' || req.user.role === 'OWNER';
+  const isWorker = req.user.role === 'WORKER';
+  const result = await pool.query(`select o.*, u.full_name as customer_name, pm.name as payment_method, dw.full_name as delivered_by_name,
+      coalesce(json_agg(json_build_object('id', i.id, 'product_id', i.product_id, 'product_name', i.product_name, 'unit_price', i.unit_price, 'quantity', i.quantity, 'subtotal', i.subtotal) order by i.id) filter (where i.id is not null), '[]') as items
+    from product_orders o join users u on u.id=o.user_id left join payment_methods pm on pm.id=o.payment_method_id left join users dw on dw.id=o.delivered_by left join product_order_items i on i.order_id=o.id
+    where ($1::boolean or $2::boolean or o.user_id=$3)
+    group by o.id, u.full_name, pm.name, dw.full_name order by o.created_at desc`, [isAdmin, isWorker, req.user.id]);
+  res.json(result.rows.map(normalizeOrder));
+});
+
+app.post('/api/store/orders', auth, async (req, res) => {
+  const { items = [], paymentMethodId, paymentReference } = req.body;
+  if (!Array.isArray(items) || !items.length) return res.status(400).json({ error: 'Agrega al menos un producto' });
+  if (!paymentMethodId) return res.status(400).json({ error: 'Selecciona un método de pago' });
+  const client = await pool.connect();
+  try {
+    await client.query('begin');
+    const method = (await client.query('select * from payment_methods where id=$1 and is_active=true', [paymentMethodId])).rows[0];
+    if (!method) throw Object.assign(new Error('Método de pago no encontrado'), { status: 404 });
+    let total = 0; const orderItems = [];
+    for (const item of items) {
+      const qty = Math.max(1, Number(item.quantity || 1));
+      const product = (await client.query('select * from products where id=$1 and is_active=true for update', [item.productId])).rows[0];
+      if (!product) throw Object.assign(new Error('Producto no encontrado'), { status: 404 });
+      if (Number(product.stock) < qty) throw Object.assign(new Error(`Stock insuficiente para ${product.name}`), { status: 409 });
+      const subtotal = Number(product.price) * qty; total += subtotal;
+      orderItems.push({ product, qty, subtotal });
+      await client.query('update products set stock=stock-$1, updated_at=now() where id=$2', [qty, product.id]);
+    }
+    let code; for (let i=0;i<5;i++){ const candidate=generateOrderCode(); const exists=await client.query('select 1 from product_orders where code=$1',[candidate]); if(!exists.rowCount){ code=candidate; break; } }
+    if (!code) throw new Error('No se pudo generar el código de compra');
+    const status = orderStatusForPayment(method);
+    const order = (await client.query('insert into product_orders (code,user_id,payment_method_id,total,status,payment_reference,paid_at) values ($1,$2,$3,$4,$5,$6,case when $5=$$paid$$ then now() else null end) returning *', [code, req.user.id, paymentMethodId, total, status, paymentReference || null])).rows[0];
+    for (const oi of orderItems) await client.query('insert into product_order_items (order_id,product_id,product_name,unit_price,quantity,subtotal) values ($1,$2,$3,$4,$5,$6)', [order.id, oi.product.id, oi.product.name, oi.product.price, oi.qty, oi.subtotal]);
+    await client.query('commit');
+    res.status(201).json(order);
+  } catch (e) { await client.query('rollback'); res.status(e.status || 500).json({ error: e.message || 'No se pudo crear la compra' }); }
+  finally { client.release(); }
+});
+
+app.post('/api/store/orders/:code/deliver', auth, requireRole('SA', 'OWNER', 'WORKER'), async (req, res) => {
+  const result = await pool.query(`update product_orders set status='delivered', delivered_by=$1, delivered_at=now() where upper(code)=upper($2) and status <> 'cancelled' returning *`, [req.user.id, req.params.code]);
+  if (!result.rowCount) return res.status(404).json({ error: 'Compra no encontrada o cancelada' });
+  res.json(result.rows[0]);
+});
+
 app.get('/api/specialists', async (req, res) => {
   const { serviceId, categoryId } = req.query;
   const result = await pool.query(`select sp.id, sp.full_name, sp.phone, sp.email, sp.bio, sp.work_start, sp.work_end,
@@ -86,33 +219,47 @@ app.get('/api/specialists', async (req, res) => {
 
 
 app.get('/api/admin/workers', auth, requireRole('SA', 'OWNER'), async (_, res) => {
-  const result = await pool.query(`select sp.*, u.dni, u.plain_password, u.is_active as user_active,
+  const result = await pool.query(`select sp.*, u.dni, u.birth_date, u.plain_password, u.is_active as user_active,
       coalesce(json_agg(distinct jsonb_build_object('id', c.id, 'name', c.name)) filter (where c.id is not null), '[]') as categories
     from specialists sp join users u on u.id=sp.user_id
     left join specialist_categories sc on sc.specialist_id=sp.id left join categories c on c.id=sc.category_id
-    group by sp.id, u.dni, u.plain_password, u.is_active order by sp.full_name`);
+    group by sp.id, u.dni, u.birth_date, u.plain_password, u.is_active order by sp.full_name`);
   res.json(result.rows);
 });
 
 app.post('/api/admin/workers', auth, requireRole('SA', 'OWNER'), async (req, res) => {
-  const { fullName, phone, email, workStart = '09:00', workEnd = '18:00', categoryIds = [] } = req.body;
-  if (!fullName || !phone) return res.status(400).json({ error: 'Nombre y celular son obligatorios' });
-  const password = generatePassword();
-  const dni = String(Date.now()).slice(-8);
-  const userResult = await pool.query(`insert into users (dni, full_name, phone, email, password_hash, plain_password, role_code) values ($1,$2,$3,$4,$5,$6,'WORKER') returning *`, [dni, fullName, phone, email || null, hashPassword(password), password]);
+  const { fullName, birthDate, phone, email, workStart = '09:00', workEnd = '18:00', categoryIds = [] } = req.body;
+  if (!fullName || !birthDate || !phone) return res.status(400).json({ error: 'Nombre, fecha de nacimiento y celular son obligatorios' });
+  const password = generateWorkerPassword(fullName, birthDate);
+  const dni = await generateWorkerUsername(fullName);
+  const userResult = await pool.query(`insert into users (dni, full_name, birth_date, phone, email, password_hash, plain_password, role_code) values ($1,$2,$3,$4,$5,$6,$7,'WORKER') returning *`, [dni, fullName, birthDate, phone, email || null, hashPassword(password), password]);
   const spResult = await pool.query(`insert into specialists (user_id, full_name, phone, email, work_start, work_end) values ($1,$2,$3,$4,$5,$6) returning *`, [userResult.rows[0].id, fullName, phone, email || null, workStart, workEnd]);
   for (const id of categoryIds) await pool.query('insert into specialist_categories (specialist_id, category_id) values ($1,$2) on conflict do nothing', [spResult.rows[0].id, id]);
   res.status(201).json({ ...spResult.rows[0], dni, plain_password: password });
 });
 
 app.patch('/api/admin/workers/:id', auth, requireRole('SA', 'OWNER'), async (req, res) => {
-  const { fullName, phone, email, workStart, workEnd, isActive, categoryIds } = req.body;
+  const { fullName, birthDate, phone, email, workStart, workEnd, isActive, categoryIds } = req.body;
   const current = await pool.query('select * from specialists where id=$1', [req.params.id]);
   if (!current.rowCount) return res.status(404).json({ error: 'Trabajadora no encontrada' });
-  const result = await pool.query(`update specialists set full_name=coalesce($1,full_name), phone=coalesce($2,phone), email=coalesce($3,email), work_start=coalesce($4,work_start), work_end=coalesce($5,work_end), is_active=coalesce($6,is_active) where id=$7 returning *`, [fullName || null, phone || null, email || null, workStart || null, workEnd || null, typeof isActive === 'boolean' ? isActive : null, req.params.id]);
-  await pool.query('update users set full_name=$1, phone=$2, email=$3, is_active=$4 where id=$5', [result.rows[0].full_name, result.rows[0].phone, result.rows[0].email, result.rows[0].is_active, result.rows[0].user_id]);
-  if (Array.isArray(categoryIds)) { await pool.query('delete from specialist_categories where specialist_id=$1', [req.params.id]); for (const id of categoryIds) await pool.query('insert into specialist_categories (specialist_id, category_id) values ($1,$2) on conflict do nothing', [req.params.id, id]); }
-  res.json(result.rows[0]);
+  const client = await pool.connect();
+  try {
+    await client.query('begin');
+    const result = await client.query(`update specialists set full_name=coalesce($1,full_name), phone=coalesce($2,phone), email=coalesce($3,email), work_start=coalesce($4,work_start), work_end=coalesce($5,work_end), is_active=coalesce($6,is_active) where id=$7 returning *`, [fullName || null, phone || null, email || null, workStart || null, workEnd || null, typeof isActive === 'boolean' ? isActive : null, req.params.id]);
+    await client.query('update users set full_name=$1, birth_date=coalesce($2,birth_date), phone=$3, email=$4, is_active=$5 where id=$6', [result.rows[0].full_name, birthDate || null, result.rows[0].phone, result.rows[0].email, result.rows[0].is_active, result.rows[0].user_id]);
+    if (Array.isArray(categoryIds)) {
+      const cleanCategoryIds = [...new Set(categoryIds.map(Number).filter(Number.isInteger))];
+      await client.query('delete from specialist_categories where specialist_id=$1', [req.params.id]);
+      for (const id of cleanCategoryIds) await client.query('insert into specialist_categories (specialist_id, category_id) values ($1,$2) on conflict do nothing', [req.params.id, id]);
+    }
+    await client.query('commit');
+    res.json(result.rows[0]);
+  } catch (error) {
+    await client.query('rollback');
+    throw error;
+  } finally {
+    client.release();
+  }
 });
 
 app.post('/api/admin/categories', auth, requireRole('SA', 'OWNER'), async (req, res) => {
@@ -144,6 +291,8 @@ app.post('/api/admin/services', auth, requireRole('SA', 'OWNER'), upload.single(
   if (!name || !description || !price || !duration || !categoryId) return res.status(400).json({ error: 'Completa título, descripción, precio, duración y categoría' });
   const cat = await pool.query('select * from categories where id=$1', [categoryId]);
   if (!cat.rowCount) return res.status(404).json({ error: 'Categoría no encontrada' });
+  const existing = await pool.query('select id from services where is_active=true and category_id=$1 and lower(trim(name))=lower(trim($2)) limit 1', [categoryId, name]);
+  if (existing.rowCount) return res.status(409).json({ error: 'Ya existe un servicio activo con ese nombre en esta categoría' });
   const imageUrl = req.file ? `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}` : null;
   const id = `${slugify(name)}-${crypto.randomBytes(2).toString('hex')}`;
   const result = await pool.query('insert into services (id,name,description,base_price,duration_minutes,category,category_id,image_url) values ($1,$2,$3,$4,$5,$6,$7,$8) returning *', [id, name, description, price, duration, cat.rows[0].name, categoryId, imageUrl]);
@@ -165,6 +314,45 @@ app.delete('/api/admin/services/:id', auth, requireRole('SA', 'OWNER'), async (r
   const result = await pool.query('update services set is_active=false where id=$1 returning *', [req.params.id]);
   if (!result.rowCount) return res.status(404).json({ error: 'Servicio no encontrado' });
   res.json({ ok: true });
+});
+
+
+app.get('/api/admin/attendance/settings', auth, requireRole('SA', 'OWNER'), async (req, res) => {
+  res.json(await attendanceSettings(req));
+});
+
+app.post('/api/admin/attendance/settings/use-current-ip', auth, requireRole('SA', 'OWNER'), async (req, res) => {
+  const ip = clientIp(req);
+  if (!ip) return res.status(400).json({ error: 'No se pudo detectar la IP actual' });
+  await pool.query(`insert into app_settings (key, value, updated_by, updated_at) values ('attendance_allowed_ip',$1,$2,now())
+    on conflict (key) do update set value=excluded.value, updated_by=excluded.updated_by, updated_at=now()`, [ip, req.user.id]);
+  res.json(await attendanceSettings(req));
+});
+
+app.get('/api/attendance/today', auth, requireRole('WORKER'), async (req, res) => {
+  const settings = await attendanceSettings(req);
+  const sp = (await pool.query('select * from specialists where user_id=$1 and is_active=true', [req.user.id])).rows[0];
+  if (!sp) return res.status(404).json({ error: 'No tienes perfil de trabajadora activo' });
+  const att = (await pool.query('select * from worker_attendance where specialist_id=$1 and work_date=current_date', [sp.id])).rows[0];
+  res.json({ workStart: String(sp.work_start).slice(0,5), workEnd: String(sp.work_end).slice(0,5), checkInAt: att?.check_in_at || null, lateSeconds: att?.late_seconds || 0, lateText: lateText(att?.late_seconds || 0), currentIp: settings.currentIp, allowedIpConfigured: Boolean(settings.allowedIp) });
+});
+
+app.post('/api/attendance/check-in', auth, requireRole('WORKER'), async (req, res) => {
+  const settings = await attendanceSettings(req);
+  if (!settings.allowedIp) return res.status(409).json({ error: 'La dueña aún no configuró la IP válida del local para asistencia' });
+  if (settings.currentIp !== settings.allowedIp) return res.status(403).json({ error: 'Tienes que estar en el local y conectada a la red WiFi autorizada para marcar asistencia' });
+  const sp = (await pool.query('select * from specialists where user_id=$1 and is_active=true', [req.user.id])).rows[0];
+  if (!sp) return res.status(404).json({ error: 'No tienes perfil de trabajadora activo' });
+  const now = new Date();
+  const [h, m] = String(sp.work_start).slice(0,5).split(':').map(Number);
+  const scheduled = new Date(now);
+  scheduled.setHours(h, m, 0, 0);
+  const lateSecondsValue = Math.max(0, Math.floor((now.getTime() - scheduled.getTime()) / 1000));
+  const result = await pool.query(`insert into worker_attendance (specialist_id,user_id,work_date,scheduled_start,check_in_at,ip_address,late_seconds)
+    values ($1,$2,current_date,$3,now(),$4,$5)
+    on conflict (specialist_id, work_date) do update set check_in_at=worker_attendance.check_in_at returning *`, [sp.id, req.user.id, sp.work_start, settings.currentIp, lateSecondsValue]);
+  const att = result.rows[0];
+  res.json({ workStart: String(sp.work_start).slice(0,5), workEnd: String(sp.work_end).slice(0,5), checkInAt: att.check_in_at, lateSeconds: att.late_seconds, lateText: lateText(att.late_seconds), currentIp: settings.currentIp, allowedIpConfigured: true });
 });
 
 app.get('/api/admin/revenue', auth, requireRole('SA', 'OWNER'), async (_, res) => {
