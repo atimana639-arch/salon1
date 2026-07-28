@@ -17,6 +17,9 @@ app.use(cors({ origin: process.env.CORS_ORIGIN?.split(',') || '*' }));
 app.set('trust proxy', true);
 app.use(express.json({ limit: '2mb' }));
 
+app.get('/healthz', (_, res) => {
+  res.json({ ok: true });
+});
 
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
